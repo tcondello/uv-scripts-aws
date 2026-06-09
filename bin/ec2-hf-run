@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# ec2-hf-run — run a UV-script recipe on an ephemeral AWS EC2 GPU instance.
+#
+# This is the AWS analog of `bin/colab-hf-run` in uv-scripts-colab. Same UX:
+#   1. read your HF token from `~/.cache/huggingface/token`
+#   2. launch a GPU EC2 instance (default: g6.xlarge, L4, ~$0.80/hr)
+#   3. wait for SSH + NVIDIA driver ready
+#   4. scp the recipe + a secure env file (with HF_TOKEN + whitelisted vars)
+#   5. ssh -tt to run the recipe with live progress streaming back
+#   6. instance self-terminates on success / failure / dropped SSH
+#
+# ⚠️  EVERY INVOCATION COSTS REAL MONEY (~$0.80/hr while running).
+#     The wrapper terminates the instance on exit. As a backstop the instance
+#     also auto-shuts-down after EC2_MAX_MINUTES (default 180). To audit:
+#       aws ec2 describe-instances \
+#         --filters Name=tag:uv-scripts-aws,Values=managed \
+#                   Name=instance-state-name,Values=running
+#
+# Usage:
+#   bin/ec2-hf-run RECIPE                # local path or http(s):// URL
+#
+# Recipe-config env vars are forwarded if set in your local shell (same list
+# as colab-hf-run so recipes are interchangeable):
+#   INPUT_DATASET  OUTPUT_DATASET  TEXT_COLUMN  IMAGE_COLUMN  AUDIO_COLUMN
+#   MODEL_ID       BATCH_SIZE      LIMIT       SPLIT       WHISPER_LANGUAGE
+#   TASK           DETECT_PROMPT   ENTITY_TYPES THRESHOLD …
+#
+# Wrapper-config env vars:
+#   EC2_INSTANCE_TYPE=g6.xlarge   GPU instance (g4dn.xlarge, g6.xlarge, g5.xlarge…)
+#   AWS_REGION=us-east-1          Region to launch in
+#   EC2_MAX_MINUTES=180           Hard-cap shutdown timer (belt-and-suspenders)
+#   KEEP_INSTANCE=1               Don't terminate on exit (for debugging)
+#   FORWARD_ENV="VAR1 VAR2"       Extra env vars to forward
+#
+# Examples:
+#   bin/ec2-hf-run recipes/embed-dataset.py
+#
+#   bin/ec2-hf-run \
+#     https://raw.githubusercontent.com/tcondello/uv-scripts-aws/main/recipes/embed-dataset.py
+
+set -euo pipefail
+
+RECIPE="${1:-}"
+if [ -z "$RECIPE" ]; then
+  echo "usage: $0 RECIPE_PATH_OR_URL" >&2
+  exit 2
+fi
+
+# --- Resolve recipe: local file or URL ---------------------------------------
+# Cleanup of TMP_SCRIPT happens in the combined trap below.
+TMP_SCRIPT=""
+
+case "$RECIPE" in
+  http://*|https://*)
+    TMP_SCRIPT=$(mktemp -t ec2-hf-recipe.XXXXXX.py)
+    echo "[ec2-hf-run] fetching $RECIPE..." >&2
+    if ! curl -fsSL "$RECIPE" -o "$TMP_SCRIPT"; then
+      echo "error: failed to download recipe from $RECIPE" >&2
+      exit 2
+    fi
+    SCRIPT="$TMP_SCRIPT"
+    SCRIPT_BASE=$(basename "${RECIPE%%\?*}" .py)
+    ;;
+  *)
+    if [ ! -f "$RECIPE" ]; then
+      echo "error: recipe not found: $RECIPE" >&2
+      echo "       (pass a local file path or an http(s):// URL)" >&2
+      exit 2
+    fi
+    SCRIPT="$RECIPE"
+    SCRIPT_BASE=$(basename "$SCRIPT" .py)
+    ;;
+esac
+
+# --- Resolve HF token from local cache ---------------------------------------
+HF_TOKEN_LOCAL="${HF_TOKEN:-}"
+if [ -z "$HF_TOKEN_LOCAL" ]; then
+  HF_TOKEN_FILE="${HF_HOME:-$HOME/.cache/huggingface}/token"
+  if [ -f "$HF_TOKEN_FILE" ]; then
+    HF_TOKEN_LOCAL=$(tr -d '[:space:]' <"$HF_TOKEN_FILE")
+  fi
+fi
+if [ -z "$HF_TOKEN_LOCAL" ]; then
+  echo "error: no HF token found." >&2
+  echo "       run: hf auth login  (or export HF_TOKEN=hf_...)" >&2
+  exit 1
+fi
+
+# --- AWS creds preflight -----------------------------------------------------
+if ! aws sts get-caller-identity >/dev/null 2>&1; then
+  echo "error: AWS credentials not configured or expired." >&2
+  echo "       run: aws configure  OR  aws sso login --profile <name>" >&2
+  exit 1
+fi
+
+# --- Knobs -------------------------------------------------------------------
+INSTANCE_TYPE="${EC2_INSTANCE_TYPE:-g6.xlarge}"
+REGION="${AWS_REGION:-us-east-1}"
+MAX_MIN="${EC2_MAX_MINUTES:-180}"
+
+export AWS_REGION="$REGION"  # so child boto3 sessions inherit it
+
+# --- Forwarded env vars (whitelist mirrors uv-scripts-colab/bin/colab-hf-run) -
+DEFAULT_FORWARD="INPUT_DATASET OUTPUT_DATASET DATASET TEXT_COLUMN IMAGE_COLUMN AUDIO_COLUMN MODEL_ID BATCH_SIZE LIMIT N_ROWS SPLIT WHISPER_LANGUAGE TASK CHUNK_LENGTH_S ENTITY_TYPES THRESHOLD MAX_TEXT_CHARS TOP_N FETCH_WORKERS FETCH_TIMEOUT DETECT_PROMPT MAX_NEW_TOKENS TEMPERATURE"
+ALL_FORWARD="$DEFAULT_FORWARD ${FORWARD_ENV:-}"
+
+# --- Infra prep (idempotent: AMI lookup, SG, key pair) -----------------------
+echo "[ec2-hf-run] preparing AWS infra in $REGION..." >&2
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+PREP_OUT=$(uv run "$SCRIPT_DIR/_ec2_prep.py" --region "$REGION")
+read -r AMI_ID SG_ID KEY_PATH <<<"$PREP_OUT"
+echo "[ec2-hf-run] AMI=$AMI_ID  SG=$SG_ID  KEY=$KEY_PATH" >&2
+
+# --- Launch instance ---------------------------------------------------------
+echo "[ec2-hf-run] launching $INSTANCE_TYPE (this terminates after ${MAX_MIN}m max)..." >&2
+USER_DATA_FILE="$SCRIPT_DIR/../bootstrap/user-data.sh"
+INSTANCE_ID=$(aws ec2 run-instances \
+  --region "$REGION" \
+  --image-id "$AMI_ID" \
+  --instance-type "$INSTANCE_TYPE" \
+  --key-name uv-scripts-aws \
+  --security-group-ids "$SG_ID" \
+  --instance-initiated-shutdown-behavior terminate \
+  --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=100,VolumeType=gp3,DeleteOnTermination=true}' \
+  --user-data "file://$USER_DATA_FILE" \
+  --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=r-${SCRIPT_BASE}-$$},{Key=uv-scripts-aws,Value=managed},{Key=MaxMinutes,Value=${MAX_MIN}}]" \
+  --query 'Instances[0].InstanceId' --output text)
+echo "[ec2-hf-run] instance: $INSTANCE_ID" >&2
+
+# --- Two-tier cleanup trap (idempotent) --------------------------------------
+cleanup() {
+  [ -n "$TMP_SCRIPT" ] && rm -f "$TMP_SCRIPT"
+  if [ "${KEEP_INSTANCE:-0}" = "1" ]; then
+    echo "[ec2-hf-run] KEEP_INSTANCE=1 — leaving $INSTANCE_ID running." >&2
+    echo "[ec2-hf-run] Terminate with: aws ec2 terminate-instances --region $REGION --instance-ids $INSTANCE_ID" >&2
+    return
+  fi
+  echo "[ec2-hf-run] terminating $INSTANCE_ID..." >&2
+  aws ec2 terminate-instances --region "$REGION" --instance-ids "$INSTANCE_ID" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+
+# --- Wait for SSH + driver bootstrap -----------------------------------------
+aws ec2 wait instance-running --region "$REGION" --instance-ids "$INSTANCE_ID"
+PUB_IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" \
+  --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+echo "[ec2-hf-run] running at $PUB_IP — waiting for cloud-init + NVIDIA driver..." >&2
+
+# Cloud-init creates /var/lib/cloud/instance/boot-finished only after user-data
+# completes, AND nvidia-smi only works once the driver is installed (~3 min).
+READY=0
+for i in $(seq 1 90); do
+  if ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 \
+         -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+         -i "$KEY_PATH" ubuntu@"$PUB_IP" \
+         'test -f /var/lib/cloud/instance/boot-finished \
+          && [ -x "$HOME/.local/bin/uv" ] \
+          && nvidia-smi >/dev/null 2>&1' \
+         2>/dev/null; then
+    READY=1
+    break
+  fi
+  sleep 10
+done
+if [ "$READY" != "1" ]; then
+  echo "error: instance never reached SSH+driver ready state (waited 15min)" >&2
+  echo "       check user-data log: ssh -i $KEY_PATH ubuntu@$PUB_IP sudo cat /var/log/user-data.log" >&2
+  exit 1
+fi
+echo "[ec2-hf-run] instance ready" >&2
+
+# --- Build env file (HF_TOKEN + whitelisted vars) ----------------------------
+# Use Python+json.dumps for bulletproof string escaping (tokens, paths,
+# anything with quotes). Token never appears in `ps`.
+ENV_FILE=$(mktemp -t ec2-hf-env.XXXXXX)
+HF_TOKEN_LOCAL="$HF_TOKEN_LOCAL" FORWARD="$ALL_FORWARD" python3 <<'PY' >"$ENV_FILE"
+import json, os
+lines = ["HF_TOKEN=" + json.dumps(os.environ["HF_TOKEN_LOCAL"])]
+forwarded = []
+for var in os.environ["FORWARD"].split():
+    val = os.environ.get(var)
+    if val:
+        lines.append(f"{var}=" + json.dumps(val))
+        forwarded.append(var)
+extras = ", ".join(forwarded) if forwarded else "(none)"
+lines.append(f"# uv-scripts-aws: HF_TOKEN + {len(forwarded)} extras: {extras}")
+print("\n".join(lines))
+PY
+chmod 600 "$ENV_FILE"
+
+# --- Ship env + recipe -------------------------------------------------------
+SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i "$KEY_PATH")
+echo "[ec2-hf-run] uploading recipe + env to instance..." >&2
+scp "${SSH_OPTS[@]}" "$ENV_FILE" ubuntu@"$PUB_IP":/tmp/recipe.env >/dev/null
+scp "${SSH_OPTS[@]}" "$SCRIPT"   ubuntu@"$PUB_IP":/tmp/recipe.py  >/dev/null
+rm -f "$ENV_FILE"
+
+# --- Execute recipe with PTY (Rich progress renders correctly) ---------------
+# Belt-and-suspenders: the recipe's final command is `sudo shutdown -h now`,
+# which on AWS (with --instance-initiated-shutdown-behavior=terminate) actually
+# terminates the instance. So even if the wrapper crashes, the laptop's lid
+# closes, or SSH drops mid-stream, the instance still self-destructs.
+echo "[ec2-hf-run] executing recipe..." >&2
+set +e
+ssh -tt "${SSH_OPTS[@]}" ubuntu@"$PUB_IP" \
+  'export PATH=$HOME/.local/bin:$PATH
+   set -a; source /tmp/recipe.env; set +a
+   uv run /tmp/recipe.py
+   STATUS=$?
+   echo "[remote] recipe exit status: $STATUS"
+   sudo shutdown -h now
+   exit $STATUS'
+EXIT_CODE=$?
+set -e
+
+echo "[ec2-hf-run] recipe finished (exit $EXIT_CODE)" >&2
+exit $EXIT_CODE
